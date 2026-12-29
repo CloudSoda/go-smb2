@@ -344,6 +344,8 @@ type conn struct {
 	// clientGuid        [16]byte
 
 	useSession atomic.Bool
+
+	dfsCache dfsReferralCache
 }
 
 func (conn *conn) borrowCredits(ctx context.Context, payloadSize int) (creditCharge uint16, grantedPayloadSize int, err error) {

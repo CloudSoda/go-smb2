@@ -261,6 +261,7 @@ func sessionSetup(ctx context.Context, conn *conn, i Initiator) (*session, error
 
 type session struct {
 	*conn
+	dialer                    *Dialer // used to reach DFS targets on other servers
 	sessionFlags              uint16
 	sessionId                 uint64
 	preauthIntegrityHashValue [64]byte

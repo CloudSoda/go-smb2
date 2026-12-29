@@ -32,6 +32,7 @@
 package smb2
 
 import (
+	"errors"
 	"io"
 	"os"
 	"syscall"
@@ -94,6 +95,11 @@ func (fs *Share) RemoveAll(path string) error {
 	err := fs.Remove(path)
 	if err == nil || os.IsNotExist(err) {
 		return nil
+	}
+
+	// Never delete through a DFS link: what lies behind it belongs to another share.
+	if errors.Is(err, errDfsLink) {
+		return err
 	}
 
 	// Otherwise, is this a directory we need to recurse into?

@@ -107,6 +107,7 @@ func (d *Dialer) DialConn(ctx context.Context, tcpConn net.Conn, address string)
 	if err != nil {
 		return nil, err
 	}
+	s.dialer = d
 
 	return &Session{s: s, ctx: context.Background(), addr: tcpConn.RemoteAddr().String(), host: address}, nil
 }
@@ -208,6 +209,14 @@ type Share struct {
 	*treeConn
 	ctx     context.Context
 	mapping utf16le.MapChars
+
+	// dfsHops is the chain of DFS links that led to this share. It is empty for
+	// a share the caller mounted. A share with hops was connected on behalf of a
+	// single File and is torn down when that File closes.
+	dfsHops []dfsHop
+	// ownsSession is set when the DFS target is on another server, reached
+	// through a session dialed just for it.
+	ownsSession bool
 }
 
 func (fs *Share) WithContext(ctx context.Context) *Share {
@@ -493,13 +502,21 @@ func (fs *Share) Rename(oldpath, newpath string) error {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
 	}
 
+	// If oldpath is behind a DFS link, the server holding the file expects a
+	// name relative to its own share.
+	newname, err := f.fs.dfsTargetName(newpath)
+	if err != nil {
+		_ = f.close()
+		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}
+	}
+
 	info := &smb2.SetInfoRequest{
 		FileInfoClass:         smb2.FileRenameInformation,
 		AdditionalInformation: 0,
 		Input: &smb2.FileRenameInformationType2Encoder{
 			ReplaceIfExists: 1, // if a file exists at newpath, overwrite it
 			RootDirectory:   0,
-			FileName:        newpath,
+			FileName:        newname,
 			Mapping:         fs.mapping,
 		},
 	}
@@ -1051,10 +1068,13 @@ func (fs *Share) createFile(name string, req *smb2.CreateRequest, followSymlinks
 		return nil, err
 	}
 
-	req.Name = name
+	fs.setCreateName(req, name)
 
 	res, err := fs.sendRecv(smb2.SMB2_CREATE, req)
 	if err != nil {
+		if f, followed, derr := fs.followDfsLink(name, req, false, err); followed {
+			return f, derr
+		}
 		return nil, err
 	}
 
@@ -1075,18 +1095,21 @@ func (fs *Share) createFileRec(name string, req *smb2.CreateRequest) (f *File, e
 			return nil, err
 		}
 
-		req.Name = name
+		fs.setCreateName(req, name)
 
 		res, err := fs.sendRecv(smb2.SMB2_CREATE, req)
 		if err != nil {
 			if rerr, ok := err.(*ResponseError); ok && erref.NtStatus(rerr.Code) == erref.STATUS_STOPPED_ON_SYMLINK {
 				if len(rerr.data) > 0 {
-					name, err = evalSymlinkError(req.Name, rerr.data[0], fs.mapping)
+					name, err = evalSymlinkError(name, rerr.data[0], fs.mapping)
 					if err != nil {
 						return nil, err
 					}
 					continue
 				}
+			}
+			if f, followed, derr := fs.followDfsLink(name, req, true, err); followed {
+				return f, derr
 			}
 			return nil, err
 		}
@@ -1172,6 +1195,10 @@ func (f *File) Close() error {
 func (f *File) close() error {
 	if f == nil || f.fd == nil {
 		return os.ErrInvalid
+	}
+
+	if len(f.fs.dfsHops) > 0 {
+		defer f.fs.teardown()
 	}
 
 	req := &smb2.CloseRequest{
@@ -1973,6 +2000,12 @@ func copyBuffer(r io.Reader, w io.Writer, buf []byte) (n int64, err error) {
 }
 
 func (f *File) copyTo(wf *File) (supported bool, n int64, err error) {
+	// A resume key is only valid within the session that issued it, and files
+	// behind DFS links can live on different servers.
+	if f.fs.session != wf.fs.session {
+		return false, 0, nil
+	}
+
 	f.m.Lock()
 	defer f.m.Unlock()
 
